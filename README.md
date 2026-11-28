@@ -32,6 +32,8 @@
 | `session_read(sessionId, offset?, limit?, maxChars?, around?, span?, msgChars?)` | 读会话，**支持分页**（`total`/`hasMore`/`nextOffset`）与**跳到命中位置**（`around` = session_search 返回的 `at`，`span` 前后各几条）。单条消息默认截断 2000 字，`around` 模式默认 16000 |
 | `session_media(sessionId?, query?, kind?, sinceDays?, limit?, extractTo?)` | 列出附件；`query` 可**按主题**跨会话找（"跟 BUCK 有关的图都在哪"）；`extractTo` 复制原始文件到目录 |
 | `memory_doctor(top?, fix?)` | 体检：索引版本/条数/体积/高频会话/附件统计/告警；`fix` 可清理并重建 |
+| `memory_append(text, file?)` | 把一条记忆追加到共享记忆文件。**由插件在 host 侧落盘，任意工作区可用**（AI 自己的 `write` 会被沙箱限制在工作区内）。带跨进程写锁，多会话并发不会互相覆盖 |
+| `memory_replace(old, new, file?)` | 精确替换共享记忆里的一段文本；找不到就报错且不改文件，写前保留 `.bak` |
 
 外加一个系统提示段 `plugin:memory`（order 210）。
 

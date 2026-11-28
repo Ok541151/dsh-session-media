@@ -32,7 +32,7 @@
  * @module dsh-session-media
  */
 
-import { readFileSync, readdirSync, existsSync, statSync, mkdirSync, writeFileSync, unlinkSync, copyFileSync, renameSync } from 'node:fs'
+import { readFileSync, readdirSync, existsSync, statSync, mkdirSync, writeFileSync, unlinkSync, copyFileSync, renameSync, rmdirSync } from 'node:fs'
 import path from 'node:path'
 import os from 'node:os'
 import zlib from 'node:zlib'
@@ -82,6 +82,13 @@ const DEFAULTS = {
   /** Floor for the stepped-down Phase-B threshold. */
   evictFloorDays: 14,
 }
+
+/**
+ * Directory the prompt section actually read from, captured once per apply().
+ * The write tools resolve against THIS (not a fresh detect) so that writing
+ * and injecting can never point at two different files.
+ */
+let activeMemoryDir = ''
 
 // ---------------------------------------------------------------------------
 // Prompt section: the memory file
@@ -906,6 +913,7 @@ export function apply(ctx, config = {}) {
       resolvedFiles = (cfg.candidateFiles || []).filter(n => existsSync(path.join(resolvedDir, n))).slice(0, 1)
     }
     const memCfg = { ...cfg, memoryDir: resolvedDir, files: resolvedFiles }
+    activeMemoryDir = resolvedDir || ''
 
     if (resolvedDir && resolvedFiles.length) {
       ctx.effect(() => {
@@ -1446,7 +1454,10 @@ export function apply(ctx, config = {}) {
           // --- memory file ---
           let resolvedDir = '', memFile = '', memChars = 0, memMtime = '', memMtimeMs = 0
           try {
-            resolvedDir = process.env.DSH_MEMORY_DIR || detectWorkspaceDir() || ''
+            // Must mirror the injection resolver (see apply: cfg.memoryDir first).
+            // Reading only env/detected here made memory_doctor report a path the
+            // plugin was not actually injecting from whenever memoryDir was set.
+            resolvedDir = cfg.memoryDir || process.env.DSH_MEMORY_DIR || detectWorkspaceDir() || ''
             for (const n of ['环境笔记.md', 'MEMORY.md', 'CLAUDE.md']) {
               const p = resolvedDir ? path.join(resolvedDir, n) : ''
               if (p && existsSync(p)) {
@@ -1501,6 +1512,141 @@ export function apply(ctx, config = {}) {
             archives: { sessions, totalMB: Number(totalMB.toFixed(1)), workspaces },
             repaired,
             warnings,
+          }
+        },
+      })
+
+      // --- memory write tools ------------------------------------------------
+      // These run in the HOST and touch the filesystem directly, so the AI file
+      // sandbox does not gate them. That is the point: a session in any
+      // workspace can maintain the one shared memory file. Guards:
+      //   - bare filename only (no separators, no '..', no absolute paths)
+      //   - every mutation holds a cross-process lock (see withFileLock)
+      //   - replace keeps a .bak and fails closed when the anchor is missing
+      //
+      // Why the lock: Node's `flag: 'a'` is NOT an atomic append on Windows --
+      // the CRT seeks to EOF per handle, so simultaneous writers overwrite each
+      // other. Measured: 100 concurrent appends survived as 7. mkdir is atomic,
+      // so a lock directory doubles as the mutex.
+      const withFileLock = (abs, fn) => {
+        const lock = abs + '.lock'
+        const deadline = Date.now() + 5000
+        let held = false
+        while (!held) {
+          try { mkdirSync(lock); held = true } catch (e) {
+            if (e && e.code !== 'EEXIST') throw e
+            if (Date.now() > deadline) throw new Error('写锁超时（另一个会话正在写同一个文件）')
+            Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 15)
+          }
+        }
+        try { return fn() } finally {
+          try { rmdirSync(lock) } catch { /* already gone */ }
+        }
+      }
+
+      const memTargetName = (dir, requested) => {
+        const req = String(requested || '').trim()
+        if (req) {
+          if (path.isAbsolute(req) || req.includes('..') || /[\\/]/.test(req)) return ''
+          return req
+        }
+        const names = Array.isArray(cfg.files) && cfg.files.length ? cfg.files : (cfg.candidateFiles || [])
+        for (const n of names) {
+          if (typeof n !== 'string' || !n) continue
+          if (path.isAbsolute(n) || n.includes('..') || /[\\/]/.test(n)) continue
+          try { if (existsSync(path.join(dir, n))) return n } catch { /* ignore */ }
+        }
+        const first = names.find(n => typeof n === 'string' && n && !path.isAbsolute(n) && !n.includes('..') && !/[\\/]/.test(n))
+        return first || '环境笔记.md'
+      }
+
+      register({
+        name: 'memory_append',
+        description: [
+          '把一条记忆追加到共享记忆文件末尾；由插件在 host 侧落盘，所以任意工作区的会话都能写（AI 自己的 write 会被文件沙箱限制在工作区内）。',
+          '目标就是注入系统提示的那一份（memoryDir 下的 环境笔记.md / MEMORY.md / CLAUDE.md）。走 O_APPEND，不会覆盖已有内容。',
+          '适合记"新踩的坑"。只写结论，写长了会挤占每轮注入预算。',
+        ].join('\n'),
+        parameters: {
+          text: { type: 'string', description: '要追加的 markdown 文本。' },
+          file: { type: 'string', description: '可选：目标文件名（裸文件名，不能含路径）。默认取当前注入的那份。' },
+        },
+        output: {
+          schema: { type: 'json' },
+          render: (_a, v) => [{ type: 'text', text: JSON.stringify(v) }],
+        },
+        async execute(args) {
+          try {
+            const text = String(args?.text ?? '')
+            if (!text.trim()) return { ok: false, error: 'text 为空' }
+            const dir = activeMemoryDir || cfg.memoryDir || process.env.DSH_MEMORY_DIR || detectWorkspaceDir() || ''
+            if (!dir) return { ok: false, error: '未能解析 memoryDir（无配置且探测不到工作区）' }
+            const name = memTargetName(dir, args?.file)
+            if (!name) return { ok: false, error: 'file 非法：只能是裸文件名' }
+            const abs = path.join(dir, name)
+            let chars = 0
+            withFileLock(abs, () => {
+              const existed = existsSync(abs)
+              const body = (existed ? '\n\n' : '') + text.replace(/\s+$/, '') + '\n'
+              try { if (existed) copyFileSync(abs, abs + '.bak') } catch { /* backup is best effort */ }
+              writeFileSync(abs, body, { encoding: 'utf8', flag: 'a' })
+              try { chars = readFileSync(abs, 'utf8').length } catch { /* ignore */ }
+            })
+            const out = { ok: true, dir, file: name, chars, appended: true }
+            if (chars > cfg.maxChars) out.warning = `记忆文件 ${chars} 字符，超过 maxChars=${cfg.maxChars}，注入时会被「保头保尾」截断`
+            return out
+          } catch (e) {
+            return { ok: false, error: String(e && e.message ? e.message : e) }
+          }
+        },
+      })
+
+      register({
+        name: 'memory_replace',
+        description: [
+          '在共享记忆文件里做一次精确文本替换（类似 edit 工具，但由插件在 host 侧写，任意工作区可用）。',
+          'old 必须与文件里的一段原文逐字一致；只替换第一处，找不到就报错且不改文件。写前自动备份为 .bak。',
+          '用于修正已记下的结论；记录新坑用 memory_append。',
+        ].join('\n'),
+        parameters: {
+          old: { type: 'string', description: '要替换的原文片段（精确匹配，含空白）。' },
+          new: { type: 'string', description: '替换成的新文本。' },
+          file: { type: 'string', description: '可选：目标文件名（裸文件名）。' },
+        },
+        output: {
+          schema: { type: 'json' },
+          render: (_a, v) => [{ type: 'text', text: JSON.stringify(v) }],
+        },
+        async execute(args) {
+          try {
+            const oldT = String(args?.old ?? '')
+            const newT = String(args?.new ?? '')
+            if (!oldT) return { ok: false, error: 'old 为空' }
+            const dir = activeMemoryDir || cfg.memoryDir || process.env.DSH_MEMORY_DIR || detectWorkspaceDir() || ''
+            if (!dir) return { ok: false, error: '未能解析 memoryDir' }
+            const name = memTargetName(dir, args?.file)
+            if (!name) return { ok: false, error: 'file 非法：只能是裸文件名' }
+            const abs = path.join(dir, name)
+            if (!existsSync(abs)) return { ok: false, error: `文件不存在：${name}` }
+            let chars = 0
+            const state = withFileLock(abs, () => {
+              if (!existsSync(abs)) return 'missing'
+              const prev = readFileSync(abs, 'utf8')
+              const i = prev.indexOf(oldT)
+              if (i < 0) return 'nomatch'
+              const body = prev.slice(0, i) + newT + prev.slice(i + oldT.length)
+              try { copyFileSync(abs, abs + '.bak') } catch { /* best effort */ }
+              const tmp = abs + '.tmp-' + process.pid + '-' + Date.now()
+              writeFileSync(tmp, body, 'utf8')
+              renameSync(tmp, abs)
+              chars = body.length
+              return 'ok'
+            })
+            if (state === 'missing') return { ok: false, error: `文件不存在：${name}` }
+            if (state === 'nomatch') return { ok: false, error: 'old 在文件中没有精确匹配（未改动任何内容）' }
+            return { ok: true, dir, file: name, chars, replaced: 1 }
+          } catch (e) {
+            return { ok: false, error: String(e && e.message ? e.message : e) }
           }
         },
       })

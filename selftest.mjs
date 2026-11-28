@@ -88,9 +88,9 @@ await check('注册 1 个记忆段', () => {
   return `order=${sections[0].order}`
 })
 
-await check('注册 4 个工具', () => {
+await check('注册 6 个工具', () => {
   const names = tools.map(t => t.name).sort().join(', ')
-  const want = 'memory_doctor, session_media, session_read, session_search'
+  const want = 'memory_append, memory_doctor, memory_replace, session_media, session_read, session_search'
   assert(names === want, `实际=${names}`)
   return names
 })
