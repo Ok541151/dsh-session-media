@@ -59,11 +59,11 @@ try {
   const { ctx, sections, tools } = mk()
   m.apply(ctx, {})
 
-  run('注册 1 个记忆段 + 4 个工具', () => {
+  run('注册 1 个记忆段 + 6 个工具', () => {
     assert(sections.length === 1, `sections=${sections.length}`)
     assert(sections[0].name === 'plugin:memory', `section=${sections[0].name}`)
     const names = tools.map(t => t.name).sort().join(',')
-    assert(names === 'memory_doctor,session_media,session_read,session_search', `tools=${names}`)
+    assert(names === 'memory_append,memory_doctor,memory_replace,session_media,session_read,session_search', `tools=${names}`)
     return names
   })
 
